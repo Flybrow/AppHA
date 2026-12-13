@@ -42,7 +42,11 @@ pub fn run(cfg: &Config) -> Result<()> {
     let auth_script = auth::init_script(&cfg.url, &cfg.token);
     let insecure = cfg.insecure_tls;
     let gpu = w.gpu;
-    let css = [(!w.animations, ui::REDUCE_MOTION_CSS), (w.hide_cursor, ui::HIDE_CURSOR_CSS)]
+    // DEBUG BUILD: /tmp/ha-kiosk-motion.css replaces the reduce-motion CSS.
+    let motion = std::fs::read_to_string("/tmp/ha-kiosk-motion.css").unwrap_or_else(|_| ui::REDUCE_MOTION_CSS.to_string());
+    crate::info!("DEBUG motion css: {motion}");
+    let motion: &'static str = Box::leak(motion.into_boxed_str());
+    let css = [(!w.animations, motion), (w.hide_cursor, ui::HIDE_CURSOR_CSS)]
         .iter()
         .filter(|(on, _)| *on)
         .map(|(_, css)| *css)

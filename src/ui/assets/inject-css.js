@@ -14,6 +14,8 @@
 
   // Lit (the HA frontend) sets `adoptedStyleSheets` right after `attachShadow`,
   // replacing the list: keep our sheet in every list a shadow root receives.
+  try { window.ipc.postMessage("debug:prefers-reduced-motion=" + matchMedia("(prefers-reduced-motion: reduce)").matches + " docOnly=" + CSS.includes("/*doc*/")); } catch {}
+  if (CSS.includes("/*doc*/")) { document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]; return; }
   const proto = ShadowRoot.prototype;
   const desc = Object.getOwnPropertyDescriptor(proto, "adoptedStyleSheets");
   if (desc && desc.set && desc.get) {
