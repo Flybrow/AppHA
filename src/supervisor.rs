@@ -382,7 +382,7 @@ fn restart_self() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        return Err(anyhow::Error::from(cmd.exec()).context("restarting on the new version"));
+        Err(anyhow::Error::from(cmd.exec()).context("restarting on the new version"))
     }
     #[cfg(not(unix))]
     {

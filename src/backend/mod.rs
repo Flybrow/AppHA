@@ -117,7 +117,12 @@ fn child_setup(cmd: &mut Command, own_group: bool) {
                 cmd.stdout(Stdio::from(fd));
             }
         }
-        unsafe { cmd.pre_exec(|| Ok(die_with_parent())) };
+        unsafe {
+            cmd.pre_exec(|| {
+                die_with_parent();
+                Ok(())
+            })
+        };
     }
     #[cfg(not(unix))]
     let _ = (cmd, own_group);
