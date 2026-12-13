@@ -43,7 +43,7 @@ Injected into pages (`src/ui/assets/`): `gesture.js` (5 taps / F10 open the sett
 
 ## Design choices
 
-- **Animations at 1 ms rather than removed**: on a Raspberry Pi 3, HA frontend animations kept the CPU at 130 %; 1 ms brings it to 5 %. Removing them entirely breaks cards waiting for `transitionend` (Bubble Card popups).
+- **Animations at 1 ms rather than removed**: on a Raspberry Pi 3, HA frontend animations kept the CPU at 130 %; 1 ms brings it to 5 %. Removing them entirely breaks cards waiting for `animationend` (Bubble Card popups). **Transitions are not touched**: forced to 1 ms inside HA's shadow roots, they delayed every dialog by ~3.5 s on a Pi 3 (tap → more-info measured at 4.7 s instead of 1.2 s). HA already follows `prefers-reduced-motion`, which WebKitGTK reports under cage.
 - **GPU off by default**: saves ~70 MB on Windows; on a Pi 3, WebKit cannot render on that GPU anyway.
 - **Updates through `curl`**: no bundled TLS stack, no RAM used between checks. On Windows the release asset is the `.exe` itself (versions ≤ 0.9.0 expected a `.zip` and must be downloaded again once).
 - **Linux install**: binary in `/opt/ha-kiosk`, config in `/etc/ha-kiosk` (`0600`), both owned by the kiosk user, so the settings screen and updates work without root. Because that binary is writable by the kiosk user, root never runs it: the installer runs its own copy (wizard), and root helpers (`touch-rotation.sh`, `deploy-version`) live in `/usr/local/lib/ha-kiosk`, owned by root. The installer also caps the journal at 50 MB (SD card) and only installs `cog` with `--with-cog`.
