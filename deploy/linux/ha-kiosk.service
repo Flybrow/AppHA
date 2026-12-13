@@ -1,12 +1,16 @@
 [Unit]
 Description=HA Kiosk (dashboard Home Assistant)
-After=network-online.target systemd-user-sessions.service
+After=network-online.target systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
+# Owns tty1: no login prompt on top of the kiosk.
+Conflicts=getty@tty1.service
 Wants=network-online.target
 
 [Service]
 User=%KIOSK_USER%
 PAMName=login
 TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
 StandardInput=tty
 StandardError=journal
 # PAMName= puts the processes in the session: `journalctl -u` does not see them.
@@ -21,7 +25,8 @@ TimeoutStopSec=10
 ExecStartPre=+/usr/local/lib/ha-kiosk/touch-rotation.sh /etc/ha-kiosk/config.toml
 # cage: single-application Wayland compositor (no desktop, no window manager).
 ExecStart=/usr/bin/cage -d -- /usr/local/bin/ha-kiosk --config /etc/ha-kiosk/config.toml run
-# on-failure: "Quit the kiosk" (normal exit) stops the service.
+# on-failure: "Quit the kiosk" (normal exit) stops the service; exit 75 (restart
+# requested, e.g. rotation change) is a failure, so systemd restarts it.
 Restart=on-failure
 RestartSec=3
 

@@ -20,7 +20,9 @@ sudo raspi-config nonint do_boot_behaviour B1   # boot without the desktop
 sudo reboot
 ```
 
-A wizard asks for your Home Assistant address and token during the install.
+A wizard asks for your Home Assistant address and token during the install. Running the same command again updates the system files and keeps your settings.
+
+Using `cog` as an external browser (`browser = "external"`)? Install with `... | sudo sh -s -- --with-cog $USER`: it is no longer installed by default (a second WebKit engine, tens of MB).
 
 </details>
 
@@ -38,8 +40,10 @@ If Windows SmartScreen warns you: **More info → Run anyway**.
 ### Use
 
 - **Settings**: tap the top-left corner 5 times, or press **F10**.
-- **Command line**: type `ha-kiosk` to see the commands, e.g. `ha-kiosk config rotation 180`.
+- **Command line**: type `ha-kiosk` to see the commands, e.g. `ha-kiosk config rotation 180`. On Linux, run it as the kiosk user (the one given to the installer), never with `sudo`: from another account, `sudo -u <kiosk user> ha-kiosk config …`.
+- **Start with the machine** (Linux): `sudo systemctl enable ha-kiosk` / `sudo systemctl disable ha-kiosk`.
 - **Logs** (Linux): `journalctl -t ha-kiosk -f`
+- **Updates**: automatic. On Linux the previous version is kept as `/opt/ha-kiosk/ha-kiosk.old`.
 
 The interface follows the system language (English or French). To force it: `ha-kiosk config language en`.
 
@@ -48,6 +52,8 @@ The interface follows the system language (English or French). To force it: `ha-
 - **Slow on a Raspberry Pi**: keep `animations` off (default). Above 60 °C a Pi 3 slows down: add a heatsink.
 - **Upside-down screen**: `ha-kiosk config rotation 180`, then `sudo systemctl restart ha-kiosk`.
 - **"Permission denied" when saving (Linux)**: run the install command again; your settings are kept.
+- **Log says the deploy files are outdated (Linux)**: the binary updated itself but the service and system files did not: run the install command again.
+- **An update broke something (Linux)**: as the kiosk user, `ha-kiosk config auto_update no`, then `mv /opt/ha-kiosk/ha-kiosk.old /opt/ha-kiosk/ha-kiosk` and `sudo systemctl restart ha-kiosk`.
 
 </details>
 
@@ -71,7 +77,9 @@ sudo raspi-config nonint do_boot_behaviour B1   # démarrage sans bureau
 sudo reboot
 ```
 
-Pendant l'installation, un assistant demande l'adresse de Home Assistant et le jeton.
+Pendant l'installation, un assistant demande l'adresse de Home Assistant et le jeton. Relancer la même commande met à jour les fichiers système et conserve vos réglages.
+
+Vous utilisez `cog` comme navigateur externe (`browser = "external"`) ? Installez avec `... | sudo sh -s -- --with-cog $USER` : il n'est plus installé par défaut (un second moteur WebKit, des dizaines de Mo).
 
 </details>
 
@@ -89,8 +97,10 @@ Si Windows SmartScreen vous avertit : **Informations complémentaires → Exécu
 ### Utilisation
 
 - **Paramètres** : 5 tapes dans le coin haut-gauche, ou **F10**.
-- **Ligne de commande** : tapez `ha-kiosk` pour voir les commandes, ex. `ha-kiosk config rotation 180`.
+- **Ligne de commande** : tapez `ha-kiosk` pour voir les commandes, ex. `ha-kiosk config rotation 180`. Sous Linux, lancez-la en tant qu'utilisateur du kiosque (celui donné à l'installation), jamais avec `sudo` : depuis un autre compte, `sudo -u <utilisateur kiosque> ha-kiosk config …`.
+- **Lancement au démarrage** (Linux) : `sudo systemctl enable ha-kiosk` / `sudo systemctl disable ha-kiosk`.
 - **Journaux** (Linux) : `journalctl -t ha-kiosk -f`
+- **Mises à jour** : automatiques. Sous Linux, la version précédente est conservée dans `/opt/ha-kiosk/ha-kiosk.old`.
 
 L'interface est en français si le système l'est. Pour forcer la langue : `ha-kiosk config language fr`.
 
@@ -99,6 +109,8 @@ L'interface est en français si le système l'est. Pour forcer la langue : `ha-k
 - **Lent sur Raspberry Pi** : laissez `animations` désactivé (par défaut). Au-delà de 60 °C, un Pi 3 ralentit : ajoutez un dissipateur.
 - **Écran à l'envers** : `ha-kiosk config rotation 180`, puis `sudo systemctl restart ha-kiosk`.
 - **« Permission denied » à l'enregistrement (Linux)** : relancez la commande d'installation ; vos réglages sont conservés.
+- **Le journal signale des fichiers de déploiement obsolètes (Linux)** : le binaire s'est mis à jour mais pas le service ni les fichiers système : relancez la commande d'installation.
+- **Une mise à jour a tout cassé (Linux)** : en tant qu'utilisateur du kiosque, `ha-kiosk config auto_update non`, puis `mv /opt/ha-kiosk/ha-kiosk.old /opt/ha-kiosk/ha-kiosk` et `sudo systemctl restart ha-kiosk`.
 
 </details>
 

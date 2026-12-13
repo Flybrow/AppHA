@@ -1,5 +1,5 @@
-# Copy to `config.toml` next to the executable
-# (or into %APPDATA%\ha-kiosk\ / ~/.config/ha-kiosk/ / /etc/ha-kiosk/).
+# Linux (installer): /etc/ha-kiosk/config.toml, owned by the kiosk user.
+# Windows: %APPDATA%\ha-kiosk\config.toml, or `config.toml` next to the executable (portable use).
 # Easier: `ha-kiosk setup` (wizard) or the settings screen.
 
 # Home Assistant address (http, https, local IP, domain name, Nabu Casa...).
@@ -22,6 +22,7 @@ language = "auto"
 browser = "auto"
 
 # External browser command; {url} is replaced by the dashboard URL.
+# cog is not installed by default: run the Linux installer with --with-cog.
 # Examples:
 #   ["cog", "--platform=drm", "{url}"]
 #   ["chromium", "--kiosk", "--noerrdialogs", "--disable-infobars", "--renderer-process-limit=1", "{url}"]
@@ -30,7 +31,8 @@ command = ["cog", "{url}"]
 # Accept a self-signed HTTPS certificate (WebView2, WebKitGTK, cog).
 insecure_tls = false
 
-# Start with the machine (Windows: user session; Linux: systemd service, change with sudo).
+# Start with the machine (Windows: user session; Linux: systemd service,
+# change with `sudo systemctl enable|disable ha-kiosk`).
 autostart = true
 
 # Automatic updates from GitHub releases (checked every 6 h).
