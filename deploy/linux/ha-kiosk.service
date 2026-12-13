@@ -24,7 +24,9 @@ TimeoutStopSec=10
 # Touchscreen follows the screen rotation (root: writes a udev rule).
 ExecStartPre=+/usr/local/lib/ha-kiosk/touch-rotation.sh /etc/ha-kiosk/config.toml
 # cage: single-application Wayland compositor (no desktop, no window manager).
-ExecStart=/usr/bin/cage -d -- /usr/local/bin/ha-kiosk --config /etc/ha-kiosk/config.toml run
+# session.sh runs `cage -d -- ha-kiosk ...` and returns ha-kiosk's exit code,
+# which cage < 0.2 (Bookworm) drops.
+ExecStart=/usr/local/lib/ha-kiosk/session.sh --config /etc/ha-kiosk/config.toml run
 # on-failure: "Quit the kiosk" (normal exit) stops the service; exit 75 (restart
 # requested, e.g. rotation change) is a failure, so systemd restarts it.
 Restart=on-failure

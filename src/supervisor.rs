@@ -373,8 +373,8 @@ fn deploy_outdated(installed: Option<&str>, expected: &str) -> bool {
 }
 
 /// Restarts the new executable with the same arguments, then exits.
-/// On Unix, replaces the process in place (same PID): cage, whose direct child is
-/// the supervisor, sees no exit and keeps the screen.
+/// On Unix, replaces the process in place (same PID): its parent (the shell that
+/// session.sh runs in cage) sees no exit, so cage keeps the screen.
 fn restart_self() -> Result<()> {
     info!("restarting on the new version");
     let mut cmd = std::process::Command::new(crate::paths::exe()?);

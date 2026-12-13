@@ -96,6 +96,7 @@ ln -s /opt/ha-kiosk/ha-kiosk /usr/local/bin/ha-kiosk
 # Owned by root on purpose: the kiosk user can replace its own binary.
 install -d -m 0755 /usr/local/lib/ha-kiosk
 install -m 0755 -o root -g root "$HERE/touch-rotation.sh" /usr/local/lib/ha-kiosk/touch-rotation.sh
+install -m 0755 -o root -g root "$HERE/session.sh" /usr/local/lib/ha-kiosk/session.sh
 # Version of these deploy files: the supervisor warns when its binary is newer.
 install -m 0644 -o root -g root "$HERE/DEPLOY_VERSION" /usr/local/lib/ha-kiosk/deploy-version
 

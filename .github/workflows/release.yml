@@ -15,8 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04-arm, name: linux-aarch64 }   # Raspberry Pi 3/4/5 (64-bit OS)
-          - { os: ubuntu-24.04, name: linux-x86_64 }
+          # Linux: built on the oldest supported glibc so the binary runs on
+          # Raspberry Pi OS / Debian 12 Bookworm (glibc 2.36) and newer.
+          - { os: ubuntu-22.04-arm, name: linux-aarch64 }   # Raspberry Pi 3/4/5 (64-bit OS)
+          - { os: ubuntu-22.04, name: linux-x86_64 }
           - { os: windows-latest, name: windows-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -35,6 +37,12 @@ jobs:
         run: test "${GITHUB_REF_NAME#v}" = "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Runs on glibc 2.36 (Debian 12 Bookworm)
+        if: runner.os == 'Linux'
+        run: |
+          need=$(objdump -T target/release/ha-kiosk | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)
+          echo "requires $need"
+          test "$(printf '%s\nGLIBC_2.36\n' "$need" | sort -V | tail -n1)" = GLIBC_2.36
 
       - name: Archive Linux
         if: runner.os == 'Linux'
