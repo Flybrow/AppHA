@@ -18,10 +18,13 @@ use crate::{exit, paths};
 pub const SETTINGS_GESTURE_JS: &str = include_str!("assets/gesture.js");
 const INJECT_CSS_JS: &str = include_str!("assets/inject-css.js");
 
-/// Near-instant (1 ms) animations and transitions rather than removed ones: some
-/// cards (Bubble Card…) wait for animationend / transitionend to open their popups.
-/// The loading page's spinner keeps turning (otherwise the kiosk looks frozen).
-pub const REDUCE_MOTION_CSS: &str = "*:not(.ha-kiosk-spinner), *::before, *::after { animation-delay: 0s !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-delay: 0s !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }";
+/// Near-instant (1 ms), single-run animations rather than removed ones: some cards
+/// (Bubble Card…) wait for animationend to open their popups. Infinite animations
+/// are what keep a Pi 3 busy. The loading page's spinner keeps turning (otherwise
+/// the kiosk looks frozen).
+/// Transitions are left alone: forced to 1 ms inside HA's components, they delayed
+/// every dialog by ~3.5 s on a Pi 3 (tap → more-info 4.7 s instead of 1.2 s).
+pub const REDUCE_MOTION_CSS: &str = "*:not(.ha-kiosk-spinner), *::before, *::after { animation-delay: 0s !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; }";
 
 /// Invisible cursor everywhere (touch screens).
 pub const HIDE_CURSOR_CSS: &str = "*, *::before, *::after { cursor: none !important; }";
@@ -262,6 +265,14 @@ fn attach(builder: WebViewBuilder<'_>, window: &Window, _insecure_tls: bool, _gp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduce_motion_leaves_transitions_alone() {
+        // Forced to 1 ms in HA's shadow roots, transitions delayed every dialog by
+        // ~3.5 s on a Pi 3.
+        assert!(!REDUCE_MOTION_CSS.contains("transition"));
+        assert!(REDUCE_MOTION_CSS.contains("animation-iteration-count: 1"));
+    }
 
     #[test]
     fn script_values_cannot_close_the_tag_or_open_a_comment() {
