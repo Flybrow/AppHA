@@ -80,8 +80,8 @@
       </select>
     </label>
     <div class="row">
-      <label><span class="name" data-fr="Largeur">Width</span><input type="number" min="200" data-key="window.width"></label>
-      <label><span class="name" data-fr="Hauteur">Height</span><input type="number" min="200" data-key="window.height"></label>
+      <label><span class="name" data-fr="Largeur">Width</span><input type="number" min="200" max="16384" data-key="window.width"></label>
+      <label><span class="name" data-fr="Hauteur">Height</span><input type="number" min="200" max="16384" data-key="window.height"></label>
     </div>
     <label><span class="name" data-fr="Rotation de l'écran">Screen rotation</span>
       <select data-key="window.rotation" data-number>
@@ -120,22 +120,22 @@
     <h2 data-fr="Stabilité">Stability</h2>
     <label class="check"><input type="checkbox" data-key="autostart">
       <span><span class="name" data-fr="Lancer au démarrage de la machine">Start with the machine</span>
-      <div class="hint" data-fr="Linux : nécessite sudo (ha-kiosk config autostart).">Linux: requires sudo (ha-kiosk config autostart).</div></span>
+      <div class="hint" data-fr="Linux : nécessite les droits administrateur (sudo systemctl enable ha-kiosk).">Linux: requires administrator rights (sudo systemctl enable ha-kiosk).</div></span>
     </label>
     <label><span class="name" data-fr="Redémarrage préventif (heures)">Preventive restart (hours)</span>
       <div class="hint" data-fr="0 = jamais.">0 = never.</div>
-      <input type="number" min="0" data-key="supervisor.restart_every_hours">
+      <input type="number" min="0" max="8760" data-key="supervisor.restart_every_hours">
     </label>
     <label><span class="name" data-fr="Limite de RAM du navigateur (Mo)">Browser RAM limit (MB)</span>
-      <div class="hint" data-fr="Au-delà, le navigateur est relancé. 0 = aucune limite. Ex. 350 sur un Raspberry Pi 3.">Above it, the browser is restarted. 0 = no limit. E.g. 350 on a Raspberry Pi 3.</div>
-      <input type="number" min="0" data-key="supervisor.max_memory_mb">
+      <div class="hint" data-fr="Au-delà, le navigateur est relancé. 0 = aucune limite, sinon 100 au minimum. Ex. 350 sur un Raspberry Pi 3.">Above it, the browser is restarted. 0 = no limit, otherwise at least 100. E.g. 350 on a Raspberry Pi 3.</div>
+      <input type="number" min="0" max="1048576" data-key="supervisor.max_memory_mb">
     </label>
     <label class="check"><input type="checkbox" data-key="supervisor.reload_on_reconnect">
       <span class="name" data-fr="Recharger quand Home Assistant redevient joignable">Reload when Home Assistant is reachable again</span>
     </label>
     <div class="row">
-      <label><span class="name" data-fr="Vérification toutes les (s)">Check every (s)</span><input type="number" min="1" data-key="supervisor.check_interval_secs"></label>
-      <label><span class="name" data-fr="Échecs avant coupure">Failures before down</span><input type="number" min="1" data-key="supervisor.failures_before_down"></label>
+      <label><span class="name" data-fr="Vérification toutes les (s)">Check every (s)</span><input type="number" min="1" max="3600" data-key="supervisor.check_interval_secs"></label>
+      <label><span class="name" data-fr="Échecs avant coupure">Failures before down</span><input type="number" min="1" max="100" data-key="supervisor.failures_before_down"></label>
     </div>
   </section>
 
@@ -164,7 +164,7 @@
 </footer>
 
 <script>
-  const INITIAL = /*CONFIG*/, CAN_CANCEL = /*CAN_CANCEL*/, VERSION = /*VERSION*/, LANG = /*LANG*/;
+  const INITIAL = /*CONFIG*/, PROBLEM = /*PROBLEM*/, CAN_CANCEL = /*CAN_CANCEL*/, VERSION = /*VERSION*/, LANG = /*LANG*/;
   const t = (en, fr) => (LANG === "fr" ? fr : en);
   if (LANG === "fr") {
     document.documentElement.lang = "fr";
@@ -182,7 +182,7 @@
 
   function read(el) {
     if (el.type === "checkbox") return el.checked;
-    if (el.type === "number" || el.hasAttribute("data-number")) return Number(el.value) || 0;
+    if (el.type === "number" || el.hasAttribute("data-number")) return Number(el.value);
     if (el.hasAttribute("data-list")) return el.value.split("\n").map((s) => s.trim()).filter(Boolean);
     return el.value.trim();
   }
@@ -202,19 +202,37 @@
     return cfg;
   }
 
+  // A number field that is empty or out of its min/max: its label, otherwise null.
+  function invalidNumber() {
+    const el = fields.find((f) => f.type === "number" && !f.closest("[hidden]") && (f.value.trim() === "" || !f.checkValidity()));
+    if (!el) return null;
+    el.focus();
+    const name = el.closest("label").querySelector(".name").textContent;
+    const range = el.max ? `${el.min}–${el.max}` : `≥ ${el.min}`;
+    return t(`${name}: a number ${range} is expected`, `${name} : nombre ${range} attendu`);
+  }
+
   function message(text, cls = "") { $("message").textContent = text; $("message").className = cls; }
   const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
+  const buttons = () => [...document.querySelectorAll("button")];
 
   // Called back by Rust.
-  window.onTestResult = (ok) => {
+  window.onTestResult = (state) => {
     $("test").disabled = false;
-    message(ok ? t("Home Assistant reachable ✔", "Home Assistant joignable ✔") : t("Home Assistant unreachable", "Home Assistant injoignable"), ok ? "ok" : "err");
+    const texts = {
+      ok: t("Home Assistant reachable ✔", "Home Assistant joignable ✔"),
+      unreachable: t("Home Assistant unreachable", "Home Assistant injoignable"),
+      invalid: t("Invalid address: http(s)://host:port expected", "Adresse invalide : http(s)://hôte:port attendu"),
+    };
+    message(texts[state] || state, state === "ok" ? "ok" : "err");
   };
   window.showError = (text) => { $("save").disabled = $("save-quit").disabled = false; message(text, "err"); };
+  // Saved, but something could not be applied: the screen closes by itself.
+  window.showWarning = (text) => message(text, "err");
   // state: "none" (up to date), "available" (tag), "error" (text).
   window.onUpdate = (state, detail) => {
-    $("update-check").disabled = false;
-    $("update-install").disabled = false;
+    installing = false;
+    buttons().forEach((b) => (b.disabled = false));
     $("update-install").hidden = state !== "available";
     if (state === "none") message(t(`Version ${VERSION} is up to date ✔`, `Version ${VERSION} à jour ✔`), "ok");
     if (state === "available") {
@@ -230,6 +248,17 @@
   syncBrowser();
   $("cancel").hidden = !CAN_CANCEL;
   $("version").textContent = `Version ${VERSION}`;
+  if (PROBLEM) message(t(`Current configuration unusable: ${PROBLEM}`, `Configuration actuelle inutilisable : ${PROBLEM}`), "err");
+
+  // Opened by accident (5 taps) and left alone: back to the dashboard after 5 min.
+  let installing = false, idle;
+  const IDLE_MS = 5 * 60 * 1000;
+  const resetIdle = () => {
+    clearTimeout(idle);
+    if (CAN_CANCEL) idle = setTimeout(() => { if (!installing) send({ action: "cancel" }); else resetIdle(); }, IDLE_MS);
+  };
+  ["pointerdown", "keydown", "input"].forEach((type) => window.addEventListener(type, resetIdle, true));
+  resetIdle();
 
   $("browser").addEventListener("change", syncBrowser);
   $("reveal").addEventListener("click", () => {
@@ -243,6 +272,8 @@
     send({ action: "test", url: read(document.querySelector("[data-key=url]")) });
   });
   const save = (quit) => {
+    const invalid = invalidNumber();
+    if (invalid) return message(invalid, "err");
     $("save").disabled = $("save-quit").disabled = true;
     message(t("Saving…", "Enregistrement…"), "muted");
     send({ action: "save", config: collect(), quit });
@@ -256,7 +287,9 @@
     send({ action: "update_check" });
   });
   $("update-install").addEventListener("click", () => {
-    $("update-install").disabled = true;
+    // Nothing else until the executable is replaced (the window cannot close either).
+    installing = true;
+    buttons().forEach((b) => (b.disabled = true));
     message(t("Downloading and installing… the kiosk will restart.", "Téléchargement et installation… le kiosk redémarrera."), "muted");
     send({ action: "update_install" });
   });

@@ -78,6 +78,7 @@ pub fn update() -> Result<()> {
 /// Reminder to apply a change to the running kiosk.
 fn apply_hint() {
     if cfg!(target_os = "linux") {
-        println!("{} sudo systemctl restart ha-kiosk", tr!("Apply:", "Appliquer :"));
+        let unit = crate::autostart::UNIT.trim_end_matches(".service");
+        println!("{} sudo systemctl restart {unit}", tr!("Apply:", "Appliquer :"));
     }
 }

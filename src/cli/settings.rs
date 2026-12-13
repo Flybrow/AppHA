@@ -18,7 +18,7 @@ pub enum Kind {
     Number,
     /// `(value, help)`; numeric values are stored as numbers.
     Choice(&'static [(&'static str, Text)]),
-    /// Space-separated arguments.
+    /// Space-separated arguments; quotes keep spaces inside one argument.
     List,
 }
 
@@ -102,7 +102,7 @@ impl Setting {
             }
             (Kind::Secret, _) => empty.into(),
             (Kind::Bool, Some(Value::Bool(b))) => if *b { tr!("yes", "oui") } else { tr!("no", "non") }.into(),
-            (Kind::List, Some(Value::Array(a))) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+            (Kind::List, Some(Value::Array(a))) => join_args(a.iter().filter_map(Value::as_str)),
             (_, Some(Value::String(t))) if t.is_empty() => empty.into(),
             (_, Some(Value::String(t))) => t.clone(),
             (_, Some(other)) => other.to_string(),
@@ -123,7 +123,7 @@ impl Setting {
                 }
                 raw.parse::<u64>().map(|n| json!(n)).unwrap_or_else(|_| json!(raw))
             }
-            Kind::List => json!(raw.split_whitespace().collect::<Vec<_>>()),
+            Kind::List => json!(split_args(raw).with_context(|| format!("{}: {}", self.name, tr!("unclosed quote", "guillemet non fermé")))?),
         })
     }
 
@@ -141,11 +141,56 @@ impl Setting {
             }
             Kind::Text | Kind::List => {
                 let shown = self.display(cfg);
-                let default = if current.is_some_and(|v| v.as_str() == Some("")) { "" } else { shown.as_str() };
-                self.parse(&prompt::ask(&question, default)?)
+                let empty = current.is_some_and(|v| v.as_str() == Some("") || v.as_array().is_some_and(Vec::is_empty));
+                let default = if empty { "" } else { shown.as_str() };
+                let answer = prompt::ask(&question, default)?;
+                // Enter keeps the current value exactly as it is.
+                if !empty && answer == shown && let Some(value) = current {
+                    return Ok(value.clone());
+                }
+                self.parse(&answer)
             }
         }
     }
+}
+
+/// Splits a command line: spaces separate arguments, except inside "…" or '…'.
+fn split_args(raw: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for c in raw.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.get_or_insert_default().push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                current.get_or_insert_default();
+            }
+            (None, c) if c.is_whitespace() => args.extend(current.take()),
+            (None, c) => current.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    args.extend(current);
+    Some(args)
+}
+
+/// Inverse of `split_args`: empty arguments, or containing spaces or quotes, are quoted.
+fn join_args<'a>(args: impl Iterator<Item = &'a str>) -> String {
+    let quote = |a: &str| {
+        let needed = a.is_empty() || a.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+        if !needed {
+            a.to_string()
+        } else if a.contains('"') {
+            format!("'{a}'")
+        } else {
+            format!("\"{a}\"")
+        }
+    };
+    args.map(quote).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -175,7 +220,30 @@ mod tests {
         assert!(find("gpu").unwrap().parse("maybe").is_err());
         assert_eq!(find("language").unwrap().parse("fr").unwrap(), json!("fr"));
         assert_eq!(find("command").unwrap().parse("cog  {url}").unwrap(), json!(["cog", "{url}"]));
+        assert_eq!(
+            find("command").unwrap().parse(r#""C:\Program Files\Chrome\chrome.exe" --kiosk {url}"#).unwrap(),
+            json!([r"C:\Program Files\Chrome\chrome.exe", "--kiosk", "{url}"])
+        );
+        assert!(find("command").unwrap().parse("\"open").is_err());
+        assert_eq!(find("failures_before_down").unwrap().parse("3").unwrap(), json!(3));
+        assert!(find("width").unwrap().parse("-1").is_err());
         assert!(find("unknown").is_err());
+    }
+
+    #[test]
+    fn command_round_trips_through_display() {
+        let mut cfg = cfg();
+        let command = find("command").unwrap();
+        let value = json!([r"C:\Program Files\Chrome\chrome.exe", "--kiosk", "{url}", "a'b"]);
+        command.set(&mut cfg, value.clone()).unwrap();
+        assert_eq!(command.parse(&command.display(&cfg)).unwrap(), value);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(split_args(r#"a "b c" 'd "e"' """#).unwrap(), ["a", "b c", "d \"e\"", ""]);
+        assert_eq!(split_args("  ").unwrap(), Vec::<String>::new());
+        assert_eq!(join_args(["a", "b c", ""].into_iter()), r#"a "b c" """#);
     }
 
     #[test]

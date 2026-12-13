@@ -27,3 +27,13 @@ pub fn command(cfg: &Config) -> Result<Command> {
     }
     Ok(cmd)
 }
+
+/// No token, the built-in WebView, or a browser that cannot use the token: an
+/// extension written earlier must not keep the old token on disk.
+pub fn forget_token_if_unused(cfg: &Config) {
+    let program = cfg.command.first().map_or("", String::as_str);
+    let used = cfg.resolved_browser() == crate::config::Browser::External && !cfg.token.is_empty() && auth::external_supports_token(program);
+    if !used {
+        auth::remove_chromium_extension();
+    }
+}

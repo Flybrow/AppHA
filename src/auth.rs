@@ -38,11 +38,16 @@ pub fn external_supports_token(program: &str) -> bool {
     Path::new(program).file_stem().and_then(|s| s.to_str()).is_some_and(|s| CHROMIUM.contains(&s))
 }
 
+/// Folder of the generated Chromium extension.
+fn extension_dir() -> Option<std::path::PathBuf> {
+    crate::paths::data_dir().map(|d| d.join("chromium-auth"))
+}
+
 /// Writes a Chromium extension (script at the start of each page, filtered on the
 /// HA origin) and returns the arguments that load it.
 pub fn chromium_extension_args(ha_url: &Url, token: &str) -> Result<Vec<String>> {
     let Some(script) = init_script(ha_url, token) else { return Ok(Vec::new()) };
-    let dir = crate::paths::data_dir().context("data directory not found")?.join("chromium-auth");
+    let dir = extension_dir().context("data directory not found")?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let manifest = serde_json::json!({
         "manifest_version": 3,
@@ -51,19 +56,24 @@ pub fn chromium_extension_args(ha_url: &Url, token: &str) -> Result<Vec<String>>
         "content_scripts": [{ "matches": ["<all_urls>"], "js": ["auth.js"], "run_at": "document_start" }],
     });
     std::fs::write(dir.join("manifest.json"), manifest.to_string())?;
-    let script_path = dir.join("auth.js");
-    std::fs::write(&script_path, script)?;
-    #[cfg(unix)]
-    {
-        // Holds the token.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // Holds the token: private from its creation.
+    crate::paths::write_private(&dir.join("auth.js"), script.as_bytes()).context("writing the token extension")?;
     Ok(vec![
         format!("--load-extension={}", dir.display()),
         // Chrome 137+ ignores --load-extension without this.
         "--disable-features=DisableLoadExtensionCommandLineSwitch".into(),
     ])
+}
+
+/// Deletes the extension written for a previous token (token cleared, or a
+/// browser that does not use it): the old token must not stay on disk.
+pub fn remove_chromium_extension() {
+    if let Some(dir) = extension_dir()
+        && dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(&dir)
+    {
+        crate::warn!("cannot remove {}: {e}", dir.display());
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +87,19 @@ mod tests {
         let script = init_script(&url, "abc").unwrap();
         assert!(script.contains("\"https://192.168.1.10:8123\""));
         assert!(script.contains("abc"));
+    }
+
+    #[test]
+    fn script_stays_valid_with_special_characters() {
+        let url = Url::parse("https://ha.local:8443/some/path").unwrap();
+        let script = init_script(&url, "a'b\"c\\d\u{2028}e</script>").unwrap();
+        assert!(script.starts_with("if (location.origin === \"https://ha.local:8443\")"));
+        // The token is inside a JSON string literal: no raw quote can end it.
+        let literal = script.split("setItem('hassTokens', ").nth(1).unwrap();
+        let literal = &literal[..literal.rfind("); }").unwrap()];
+        let stored: String = serde_json::from_str(literal).unwrap();
+        let tokens: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(tokens["access_token"], "a'b\"c\\d\u{2028}e</script>");
     }
 
     #[test]

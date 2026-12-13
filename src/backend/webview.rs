@@ -1,6 +1,8 @@
 //! Built-in system WebView: WebView2 (Windows) or WebKitGTK (Linux).
 //! Runs in a child process started by the supervisor.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -8,13 +10,12 @@ use url::Url;
 use wry::WebViewBuilder;
 
 use crate::config::Config;
-use crate::{auth, health};
 use crate::ui::{self, WindowSpec, js_string, render};
-
-/// Exit code asking the supervisor to open the settings.
-pub const EXIT_SETTINGS: i32 = 4;
+use crate::{auth, exit, health};
 
 const LOADING: &str = include_str!("../ui/assets/loading.html");
+/// Script for the Home Assistant pages (no service worker, error page watchdog).
+const HA_PAGE_JS: &str = include_str!("../ui/assets/ha-page.js");
 
 pub fn run(cfg: &Config) -> Result<()> {
     let w = &cfg.window;
@@ -25,7 +26,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         height: w.height,
         // Persistent profile: cookies, cache and HA session survive restarts.
         profile: "webview",
-        close_code: 0,
+        close_code: exit::SAVED,
         insecure_tls: cfg.insecure_tls,
         gpu: w.gpu,
         animations: w.animations,
@@ -36,6 +37,8 @@ pub fn run(cfg: &Config) -> Result<()> {
         LOADING,
         &[("BASE", &js_string(cfg.url.as_str())), ("TARGET", &js_string(cfg.dashboard_url().as_str()))],
     );
+    let origin = cfg.url.origin().ascii_serialization();
+    let ha_page_js = HA_PAGE_JS.replace("/*ORIGIN*/", &js_string(&origin));
     let auth_script = auth::init_script(&cfg.url, &cfg.token);
     let insecure = cfg.insecure_tls;
     let gpu = w.gpu;
@@ -44,12 +47,16 @@ pub fn run(cfg: &Config) -> Result<()> {
         .filter(|(on, _)| *on)
         .map(|(_, css)| *css)
         .collect::<Vec<_>>()
-        .join("
-");
+        .join("\n");
     let base = cfg.url.clone();
+    let waiting = Arc::new(AtomicBool::new(false));
 
     ui::run(spec, move |mut builder, ui| {
-        builder = builder.with_html(html).with_initialization_script(ui::SETTINGS_GESTURE_JS);
+        builder = builder
+            .with_html(html)
+            // Every frame: taps inside a frame are passed up to the top page.
+            .with_initialization_script_for_main_only(ui::SETTINGS_GESTURE_JS, false)
+            .with_initialization_script(ha_page_js);
         if !css.is_empty() {
             builder = builder.with_initialization_script(ui::inject_css_script(&css));
         }
@@ -59,14 +66,23 @@ pub fn run(cfg: &Config) -> Result<()> {
         if let Some(script) = &auth_script {
             builder = builder.with_initialization_script(script);
         }
-        builder = builder.with_ipc_handler(move |req| match req.body().as_str() {
-            "ready" => wait_then_redirect(ui.clone(), base.clone()),
-            body if body.starts_with("debug:") => crate::info!("animations {}", &body[6..]),
-            "settings" => {
-                ui::allow_foreground_handoff();
-                ui.exit(EXIT_SETTINGS)
+        builder = builder.with_ipc_handler(move |req| {
+            let from_ha = req.uri().to_string().starts_with(&origin);
+            match (req.body().as_str(), from_ha) {
+                // Only the local loading page waits for HA, and only once.
+                ("ready", false) => {
+                    if !waiting.swap(true, Ordering::SeqCst) {
+                        wait_then_redirect(ui.clone(), base.clone());
+                    }
+                }
+                ("stuck", true) => crate::warn!("Home Assistant page not loaded, reloading"),
+                (body, _) if body.starts_with("debug:") => crate::info!("page: {}", &body[6..]),
+                ("settings", _) => {
+                    ui::allow_foreground_handoff();
+                    ui.exit(exit::OPEN_SETTINGS);
+                }
+                (body, _) => crate::warn!("unexpected page message ignored: {:.80}", body),
             }
-            _ => {}
         });
         Ok(apply_browser_args(builder, gpu, insecure))
     })
@@ -106,4 +122,16 @@ fn apply_browser_args(builder: WebViewBuilder<'_>, gpu: bool, insecure: bool) ->
 fn apply_browser_args(builder: WebViewBuilder<'_>, _gpu: bool, insecure: bool) -> WebViewBuilder<'_> {
     let _ = insecure; // handled by the WebKitGTK TLS policy (ui::attach)
     builder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ha_page_script_gets_the_origin() {
+        let script = HA_PAGE_JS.replace("/*ORIGIN*/", &js_string("https://ha:8123"));
+        assert!(script.contains(r#"location.origin !== "https://ha:8123""#));
+        assert!(!script.contains("/*ORIGIN*/"));
+    }
 }

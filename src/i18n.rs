@@ -36,8 +36,11 @@ pub fn set(language: Language) {
 pub fn is_fr() -> bool {
     let mut value = CURRENT.load(Ordering::Relaxed);
     if value == UNSET {
-        value = detect();
-        CURRENT.store(value, Ordering::Relaxed);
+        // Only fills the unset value: never overrides a `set` done meanwhile.
+        value = match CURRENT.compare_exchange(UNSET, detect(), Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => CURRENT.load(Ordering::Relaxed),
+            Err(current) => current,
+        };
     }
     value == FR
 }

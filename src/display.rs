@@ -22,15 +22,35 @@ pub fn apply_rotation(cfg: &Config) {
         270 => "270",
         _ => "normal",
     };
-    let Ok(out) = Command::new("wlr-randr").output() else { return };
-    // Output names are the non-indented lines: `DSI-1 "…"`.
+    let out = match Command::new("wlr-randr").output() {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            warn!("rotation: wlr-randr failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            return;
+        }
+        Err(e) => {
+            warn!("rotation: cannot start wlr-randr: {e}");
+            return;
+        }
+    };
     let listing = String::from_utf8_lossy(&out.stdout);
-    for output in listing.lines().filter(|l| !l.starts_with(char::is_whitespace)).filter_map(|l| l.split_whitespace().next()) {
-        match Command::new("wlr-randr").args(["--output", output, "--transform", transform]).status() {
-            Ok(s) if s.success() => info!("rotation {transform} applied to {output}"),
-            _ => warn!("cannot rotate {output}"),
+    let outputs = output_names(&listing);
+    if outputs.is_empty() {
+        warn!("rotation: no display output listed by wlr-randr");
+    }
+    for output in outputs {
+        match Command::new("wlr-randr").args(["--output", output, "--transform", transform]).output() {
+            Ok(r) if r.status.success() => info!("rotation {transform} applied to {output}"),
+            Ok(r) => warn!("cannot rotate {output}: {}", String::from_utf8_lossy(&r.stderr).trim()),
+            Err(e) => warn!("cannot rotate {output}: {e}"),
         }
     }
+}
+
+/// Output names in a `wlr-randr` listing: the non-indented lines, `DSI-1 "…"`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn output_names(listing: &str) -> Vec<&str> {
+    listing.lines().filter(|l| !l.starts_with(char::is_whitespace)).filter_map(|l| l.split_whitespace().next()).collect()
 }
 
 #[cfg(not(unix))]
@@ -65,4 +85,16 @@ pub fn compositor_alive() -> bool {
 #[cfg(not(unix))]
 pub fn compositor_alive() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_names_are_the_unindented_lines() {
+        let listing = "DSI-1 \"Raspberry Pi 7\" (DSI-1)\n  Enabled: yes\n  Modes:\n    800x480 px\nHDMI-A-1 \"Dell\"\n  Enabled: no\n";
+        assert_eq!(output_names(listing), ["DSI-1", "HDMI-A-1"]);
+        assert!(output_names("").is_empty());
+    }
 }

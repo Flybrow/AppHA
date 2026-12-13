@@ -8,6 +8,7 @@ mod cli;
 mod config;
 mod console;
 mod display;
+mod exit;
 mod health;
 mod i18n;
 mod log;
@@ -18,7 +19,8 @@ mod supervisor;
 mod ui;
 mod update;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -53,21 +55,27 @@ enum Cmd {
     Webview,
 }
 
+/// Set for the processes started by the supervisor (WebView, settings): their
+/// errors go to the log, never to a dialog that would block the kiosk.
+static INTERNAL: AtomicBool = AtomicBool::new(false);
+
 fn main() {
+    // Before anything replaces the executable (update): see `paths::exe`.
+    let _ = paths::exe();
     let console = console::attach();
     if let Err(e) = run() {
         let text = format!("{e:#}");
         eprintln!("[ha-kiosk] {}: {text}", tr!("ERROR", "ERREUR"));
-        if !console {
+        if !console && !INTERNAL.load(Ordering::Relaxed) {
             console::error_dialog(&text);
         }
-        std::process::exit(1);
+        std::process::exit(exit::FAILURE);
     }
 }
 
 fn run() -> Result<()> {
-    let explicit_config = config_argument();
-    if let Ok(path) = config::locate(explicit_config.clone()) {
+    let explicit_config = config_argument(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()));
+    if let Ok(path) = config::locate(explicit_config) {
         i18n::set(config::peek_language(&path));
     }
     let mut command = translated_command();
@@ -77,38 +85,48 @@ fn run() -> Result<()> {
         print!("{}", cli::summary());
         return Ok(());
     }
-    update::cleanup();
     let command = cli.command.unwrap_or(Cmd::Run);
+    if matches!(command, Cmd::Webview | Cmd::Settings { .. }) {
+        INTERNAL.store(true, Ordering::Relaxed);
+    }
     if let Cmd::Update = command {
         return cli::update();
     }
     let path = config::locate(cli.config)?;
-    match &command {
-        Cmd::Config { name, value } => return cli::config_cmd::run(&path, name.as_deref(), value.as_deref()),
-        Cmd::Setup => return cli::wizard::run(&path),
-        Cmd::Settings { first_run } => return ui::settings::run(&path, !first_run),
-        _ => {}
+    match command {
+        Cmd::Run => run_kiosk(&path),
+        Cmd::Setup => cli::wizard::run(&path),
+        Cmd::Config { name, value } => cli::config_cmd::run(&path, name.as_deref(), value.as_deref()),
+        Cmd::Settings { first_run } => ui::settings::run(&path, !first_run),
+        Cmd::Webview => backend::webview::run(&load_config(&path)?),
+        Cmd::Check => cli::check(&load_config(&path)?, &path),
+        Cmd::Update => cli::update(),
     }
-    // First launch: ask for the configuration before supervising.
-    if matches!(command, Cmd::Run) && !path.is_file() {
-        match backend::open_settings(&path, false)? {
+}
+
+fn load_config(path: &Path) -> Result<config::Config> {
+    let cfg = config::Config::load(path)?;
+    i18n::set(cfg.language);
+    Ok(cfg)
+}
+
+/// `run`: first launch, or a file that cannot be used: the configuration is
+/// asked on screen before supervising (never a black screen).
+fn run_kiosk(path: &Path) -> Result<()> {
+    update::cleanup();
+    if let Err(e) = config::Config::load(path) {
+        if path.is_file() {
+            warn!("{e:#}");
+        }
+        match backend::open_settings(path, false)? {
             backend::SettingsOutcome::Saved | backend::SettingsOutcome::Updated => {}
             backend::SettingsOutcome::Quit => return Ok(()),
             backend::SettingsOutcome::Cancelled => anyhow::bail!(tr!("no configuration saved", "aucune configuration enregistrée")),
         }
     }
-    let cfg = config::Config::load(&path)?;
-    i18n::set(cfg.language);
-
-    match command {
-        Cmd::Run => {
-            backend::die_with_parent();
-            supervisor::run(cfg, &path)
-        }
-        Cmd::Webview => backend::webview::run(&cfg),
-        Cmd::Check => cli::check(&cfg, &path),
-        Cmd::Settings { .. } | Cmd::Update | Cmd::Setup | Cmd::Config { .. } => unreachable!(),
-    }
+    let cfg = load_config(path)?;
+    backend::die_with_parent();
+    supervisor::run(cfg, path)
 }
 
 /// Clap definition with texts in the current language; `--help` shows the same
@@ -132,15 +150,23 @@ fn translated_command() -> clap::Command {
 }
 
 /// `--config` / `-c` read before full parsing, to pick the help language.
-fn config_argument() -> Option<PathBuf> {
-    let mut args = std::env::args_os().skip(1);
+/// Same forms as clap: `-c x`, `-cx`, `--config x`, `--config=x`.
+fn config_argument(args: impl IntoIterator<Item = String>) -> Option<PathBuf> {
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let arg = arg.to_string_lossy().into_owned();
+        if arg == "--" {
+            break;
+        }
         if arg == "-c" || arg == "--config" {
             return args.next().map(PathBuf::from);
         }
         if let Some(value) = arg.strip_prefix("--config=") {
             return Some(PathBuf::from(value));
+        }
+        if let Some(value) = arg.strip_prefix("-c")
+            && !value.is_empty()
+        {
+            return Some(PathBuf::from(value.strip_prefix('=').unwrap_or(value)));
         }
     }
     None
@@ -153,7 +179,31 @@ fn launched_from_terminal() -> bool {
         // In release builds, a console exists only if a parent terminal lent one.
         return console::attached() && std::io::stdout().is_terminal();
     }
-    std::env::var_os("INVOCATION_ID").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        && std::io::stdin().is_terminal()
+    std::env::var_os("INVOCATION_ID").is_none() && std::io::stdin().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arg(list: &[&str]) -> Option<PathBuf> {
+        config_argument(list.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn config_argument_forms() {
+        assert_eq!(arg(&["-c", "a.toml", "run"]), Some("a.toml".into()));
+        assert_eq!(arg(&["--config", "b.toml"]), Some("b.toml".into()));
+        assert_eq!(arg(&["--config=c.toml"]), Some("c.toml".into()));
+        assert_eq!(arg(&["-cd.toml"]), Some("d.toml".into()));
+        assert_eq!(arg(&["-c=e.toml"]), Some("e.toml".into()));
+        assert_eq!(arg(&["run", "-c"]), None);
+        assert_eq!(arg(&["run"]), None);
+        assert_eq!(arg(&["config", "--", "-cx"]), None);
+    }
+
+    #[test]
+    fn command_line_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

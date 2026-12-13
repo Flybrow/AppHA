@@ -9,8 +9,10 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Fullscreen, Window, WindowBuilder};
 use wry::{WebContext, WebView, WebViewBuilder};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::config::WindowMode;
-use crate::paths;
+use crate::{exit, paths};
 
 /// Script injected in every page: gesture and shortcut opening the settings.
 pub const SETTINGS_GESTURE_JS: &str = include_str!("assets/gesture.js");
@@ -18,7 +20,8 @@ const INJECT_CSS_JS: &str = include_str!("assets/inject-css.js");
 
 /// Near-instant (1 ms) animations and transitions rather than removed ones: some
 /// cards (Bubble Card…) wait for animationend / transitionend to open their popups.
-pub const REDUCE_MOTION_CSS: &str = "*, *::before, *::after { animation-delay: 0s !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-delay: 0s !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }";
+/// The loading page's spinner keeps turning (otherwise the kiosk looks frozen).
+pub const REDUCE_MOTION_CSS: &str = "*:not(.ha-kiosk-spinner), *::before, *::after { animation-delay: 0s !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-delay: 0s !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }";
 
 /// Invisible cursor everywhere (touch screens).
 pub const HIDE_CURSOR_CSS: &str = "*, *::before, *::after { cursor: none !important; }";
@@ -33,6 +36,18 @@ pub const DEBUG_ANIMATIONS_JS: &str = include_str!("assets/debug-animations.js")
 pub enum UiEvent {
     Eval(String),
     Exit(i32),
+}
+
+/// While set (an update being installed), the window refuses to close: exiting
+/// in the middle of the executable swap could leave none.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_busy(busy: bool) {
+    BUSY.store(busy, Ordering::SeqCst);
+}
+
+fn busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
 }
 
 /// Thread-safe handle to drive the UI from an IPC handler.
@@ -107,10 +122,12 @@ where
         let _keep_alive = (&window, &context);
         match event {
             Event::UserEvent(UiEvent::Eval(js)) => {
-                let _ = webview.evaluate_script(&js);
+                if let Err(e) = webview.evaluate_script(&js) {
+                    crate::warn!("script not run: {e}");
+                }
             }
-            Event::UserEvent(UiEvent::Exit(code)) => std::process::exit(code),
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => std::process::exit(close_code),
+            Event::UserEvent(UiEvent::Exit(code)) if !busy() => std::process::exit(code),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } if !busy() => std::process::exit(close_code),
             _ => {}
         }
     });
@@ -134,10 +151,29 @@ pub fn allow_foreground_handoff() {}
 
 const THEME_CSS: &str = include_str!("assets/theme.css");
 
-/// Fills an HTML template: `/*THEME*/`, `/*LANG*/`, then each `/*KEY*/` with its value.
+/// Fills an HTML template: `/*THEME*/`, `/*LANG*/` and each `/*KEY*/` with its
+/// value, in a single pass: a value containing `/*KEY*/` is not expanded again.
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
-    let base = template.replace("/*THEME*/", THEME_CSS).replace("/*LANG*/", &js_string(crate::i18n::code()));
-    vars.iter().fold(base, |html, (key, value)| html.replace(&format!("/*{key}*/"), value))
+    let lang = js_string(crate::i18n::code());
+    let value = |key: &str| match key {
+        "THEME" => Some(THEME_CSS),
+        "LANG" => Some(lang.as_str()),
+        _ => vars.iter().find(|(k, _)| *k == key).map(|(_, v)| *v),
+    };
+    let mut out = String::with_capacity(template.len() + THEME_CSS.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("/*") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("*/") else { break };
+        out.push_str(&rest[..start]);
+        match value(&after[..end]) {
+            Some(v) => out.push_str(v),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// JSON string usable as is in JavaScript.
@@ -145,22 +181,37 @@ pub fn js_string(s: &str) -> String {
     js_value(&serde_json::Value::from(s))
 }
 
-/// JSON value safe inside a `<script>`: `</` is escaped so a value containing
-/// `</script>` cannot close the tag.
+/// JSON value safe inside a `<script>`: every `<` is escaped, so a value can
+/// neither close the tag (`</script>`) nor open a comment (`<!--`). JSON only
+/// has `<` inside strings, where `\u003c` means the same character.
 pub fn js_value(value: &serde_json::Value) -> String {
-    value.to_string().replace("</", r"<\/")
+    value.to_string().replace('<', r"\u003c")
 }
 
 #[cfg(target_os = "linux")]
 fn attach(builder: WebViewBuilder<'_>, window: &Window, insecure_tls: bool, gpu: bool) -> wry::Result<WebView> {
     use tao::platform::unix::WindowExtUnix;
-    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, TLSErrorsPolicy, WebViewExt, WebsiteDataManagerExt};
+    use webkit2gtk::{
+        CacheModel, HardwareAccelerationPolicy, SettingsExt, TLSErrorsPolicy, WebContextExt, WebViewExt, WebsiteDataManagerExt,
+    };
     use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
     let webview = builder.build_gtk(window.default_vbox().expect("tao GTK vbox"))?;
-    if let Some(settings) = WebViewExt::settings(&webview.webview()) {
+    let view = webview.webview();
+    if let Some(settings) = WebViewExt::settings(&view) {
         let policy = if gpu { HardwareAccelerationPolicy::Always } else { HardwareAccelerationPolicy::Never };
         settings.set_hardware_acceleration_policy(policy);
+        // A kiosk never goes back: no page kept in memory for that.
+        settings.set_enable_page_cache(false);
     }
+    // Smaller in-memory caches than a general-purpose browser (1 GB boards).
+    if let Some(context) = view.context() {
+        context.set_cache_model(CacheModel::DocumentBrowser);
+    }
+    // Page process killed (out of memory) or crashed: the page would stay blank.
+    let _ = view.connect_web_process_terminated(|_, reason| {
+        crate::warn!("web process terminated: {reason:?}");
+        std::process::exit(exit::WEB_PROCESS_GONE);
+    });
     if insecure_tls {
         // The loading page is local: the policy applies before any request to HA.
         if let Some(manager) = webview.webview().website_data_manager() {
@@ -170,7 +221,40 @@ fn attach(builder: WebViewBuilder<'_>, window: &Window, insecure_tls: bool, gpu:
     Ok(webview)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn attach(builder: WebViewBuilder<'_>, window: &Window, _insecure_tls: bool, _gpu: bool) -> wry::Result<WebView> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    };
+    use wry::WebViewExtWindows;
+    let webview = builder.build(window)?;
+    // Page or browser process gone (out of memory, crash, hung): the page would
+    // stay blank. Other kinds (GPU, utilities) are recovered by WebView2 itself.
+    let handler = webview2_com::ProcessFailedEventHandler::create(Box::new(|_, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        if let Some(args) = args {
+            unsafe { args.ProcessFailedKind(&mut kind)? };
+        }
+        let fatal = [
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+        ];
+        if fatal.contains(&kind) {
+            crate::warn!("WebView2 process failed (kind {})", kind.0);
+            std::process::exit(exit::WEB_PROCESS_GONE);
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    if let Err(e) = unsafe { webview.webview().add_ProcessFailed(&handler, &mut token) } {
+        crate::warn!("cannot watch the WebView2 processes: {e}");
+    }
+    Ok(webview)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn attach(builder: WebViewBuilder<'_>, window: &Window, _insecure_tls: bool, _gpu: bool) -> wry::Result<WebView> {
     builder.build(window)
 }
@@ -180,13 +264,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn script_values_cannot_close_the_tag() {
-        assert_eq!(js_string("a</script>b"), r#""a<\/script>b""#);
+    fn script_values_cannot_close_the_tag_or_open_a_comment() {
+        assert_eq!(js_string("a</script>b"), r#""a\u003c/script>b""#);
+        assert!(!js_string("<!--<script>").contains('<'));
+        let back: String = serde_json::from_str(&js_string("x</script><!--")).unwrap();
+        assert_eq!(back, "x</script><!--");
     }
 
     #[test]
     fn render_replaces_placeholders() {
         let html = render("<style>/*THEME*/</style>/*X*/", &[("X", "42")]);
         assert!(html.ends_with("42") && !html.contains("/*THEME*/"));
+    }
+
+    #[test]
+    fn render_is_single_pass() {
+        // A value containing a placeholder is inserted as is.
+        let html = render("/*A*/|/*B*/", &[("A", "/*B*/"), ("B", "b")]);
+        assert_eq!(html, "/*B*/|b");
+        // Unknown placeholders and plain comments are left untouched.
+        assert_eq!(render("x /* note */ /*NOPE*/ /* open", &[]), "x /* note */ /*NOPE*/ /* open");
+    }
+
+    #[test]
+    fn templates_have_no_unfilled_placeholder() {
+        for (template, keys) in [
+            (include_str!("assets/loading.html"), &["BASE", "TARGET"][..]),
+            (include_str!("assets/settings.html"), &["CONFIG", "PROBLEM", "CAN_CANCEL", "VERSION"][..]),
+        ] {
+            let vars: Vec<(&str, &str)> = keys.iter().map(|k| (*k, "null")).collect();
+            let html = render(template, &vars);
+            for key in ["THEME", "LANG"].iter().chain(keys) {
+                assert!(!html.contains(&format!("/*{key}*/")), "{key} left in a template");
+            }
+        }
+    }
+
+    #[test]
+    fn css_injection_script_embeds_a_string() {
+        let script = inject_css_script("a { b: \"c\" } </style>");
+        assert!(!script.contains("/*CSS*/"));
+        assert!(script.contains(r#"const CSS = "a { b: \"c\" } \u003c/style>";"#));
     }
 }

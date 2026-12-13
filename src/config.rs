@@ -32,7 +32,7 @@ pub enum WindowMode {
     Borderless,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WindowConfig {
     pub mode: WindowMode,
@@ -47,9 +47,6 @@ pub struct WindowConfig {
     pub animations: bool,
     /// Hides the mouse cursor (touch screens).
     pub hide_cursor: bool,
-    /// Legacy setting (`fullscreen = false`), converted to `mode` on load.
-    #[serde(skip_serializing)]
-    fullscreen: Option<bool>,
 }
 
 impl Default for WindowConfig {
@@ -62,12 +59,11 @@ impl Default for WindowConfig {
             rotation: 0,
             animations: !cfg!(target_os = "linux"),
             hide_cursor: false,
-            fullscreen: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SupervisorConfig {
     /// Interval between checks (HA health, memory, process).
@@ -94,7 +90,7 @@ impl Default for SupervisorConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Config {
     pub url: Url,
     #[serde(default)]
@@ -153,74 +149,112 @@ fn default_command() -> Vec<String> {
 }
 
 impl Config {
+    /// Reads the file. Numeric settings out of range are brought back in range
+    /// with a warning rather than refused: a kiosk must keep starting after an
+    /// update that tightens the limits.
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        if cfg.window.fullscreen.take() == Some(false) && cfg.window.mode == WindowMode::Fullscreen {
-            cfg.window.mode = WindowMode::Windowed;
+        let mut json = read_file(path)?;
+        normalize(&mut json);
+        for key in unknown_keys(&json) {
+            crate::warn!("{}: unknown setting `{key}` ignored", path.display());
         }
+        let mut cfg: Config = serde_json::from_value(json).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.check_bounds(true)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Config sent by the settings screen or the CLI (JSON), validated.
-    pub fn from_json(json: serde_json::Value) -> Result<Self> {
-        let cfg: Config = serde_json::from_value(json).context(tr!("invalid settings", "paramètres invalides"))?;
+    /// Config sent by the settings screen or the CLI (JSON), validated strictly.
+    pub fn from_json(mut json: serde_json::Value) -> Result<Self> {
+        normalize(&mut json);
+        let mut cfg: Config = serde_json::from_value(json).context(tr!("invalid settings", "paramètres invalides"))?;
+        cfg.check_bounds(false)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
     /// Validates, saves, then applies what affects the system (autostart).
-    /// Single entry point for every change.
-    pub fn commit(json: serde_json::Value, path: &Path) -> Result<Config> {
+    /// Single entry point for every change. A file that could not be loaded is
+    /// kept as `config.toml.bak` before being replaced. Returns a warning when the
+    /// file is saved but the system change failed.
+    pub fn commit(json: serde_json::Value, path: &Path) -> Result<Option<String>> {
         let cfg = Config::from_json(json)?;
+        if path.is_file() && Config::load(path).is_err() {
+            let backup = path.with_extension("toml.bak");
+            match std::fs::copy(path, &backup) {
+                Ok(_) => crate::info!("previous (invalid) config kept as {}", backup.display()),
+                Err(e) => crate::warn!("cannot back up {}: {e}", path.display()),
+            }
+        }
         cfg.save(path)?;
-        crate::autostart::apply(cfg.autostart)
-            .context(tr!("settings saved, but autostart not applied", "configuration enregistrée, mais démarrage automatique non appliqué"))?;
-        Ok(cfg)
+        // Tests must not touch the real system startup entries.
+        let applied = if cfg!(test) { Ok(()) } else { crate::autostart::apply(cfg.autostart, path) };
+        let warning = applied.err().map(|e| {
+            format!(
+                "{} {e:#}",
+                tr!("Settings saved, but autostart not applied:", "Configuration enregistrée, mais démarrage automatique non appliqué :")
+            )
+        });
+        Ok(warning)
     }
 
     /// Atomic write (temporary file, then rename): a power cut never leaves a
-    /// truncated file. On Unix, owner and permissions of the existing file are kept
-    /// (the token stays protected). Falls back to a direct write when only the
-    /// file, not its directory, is writable.
+    /// truncated file. The temporary file is private from its creation; on Unix,
+    /// owner and permissions of the existing file are then copied (the token
+    /// stays protected). Falls back to a direct write when only the file, not its
+    /// directory, is writable.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let raw = toml::to_string_pretty(self).context("serializing the config")?;
         let tmp = path.with_extension("toml.tmp");
-        match std::fs::write(&tmp, &raw) {
+        match paths::write_private(&tmp, raw.as_bytes()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_file() => {
                 return std::fs::write(path, raw).with_context(|| format!("writing {}", path.display()));
             }
-            Err(e) => return Err(e).with_context(|| format!("writing {}", tmp.display())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("writing {}", tmp.display()));
+            }
         }
         #[cfg(unix)]
-        copy_ownership(path, &tmp)?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        let prepared = copy_ownership(path, &tmp);
+        #[cfg(not(unix))]
+        let prepared: Result<()> = Ok(());
+        let result = prepared.and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Config to edit (wizard, `config`, settings screen): defaults completed by
-    /// the file. An invalid file is reported and kept as far as possible instead
-    /// of being silently replaced.
-    pub fn editable_json(path: &Path) -> serde_json::Value {
+    /// the file, plus the reason the file is unusable, if it is. An invalid file
+    /// is kept as far as possible instead of being silently replaced.
+    pub fn editable(path: &Path) -> (serde_json::Value, Option<String>) {
         let mut json = serde_json::to_value(Config::default()).unwrap_or_default();
         if !path.is_file() {
-            return json;
+            return (json, None);
         }
-        let file = std::fs::read_to_string(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|raw| toml::from_str::<serde_json::Value>(&raw).map_err(Into::into));
-        match file {
-            Ok(values) => merge(&mut json, values),
-            Err(e) => crate::warn!("{} unreadable ({e}): showing defaults", path.display()),
+        let problem = match read_file(path) {
+            Ok(values) => {
+                merge(&mut json, values);
+                normalize(&mut json);
+                Config::from_json(json.clone()).err().map(|e| format!("{e:#}"))
+            }
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if let Some(p) = &problem {
+            crate::warn!("current config is invalid: {p}");
         }
-        if let Err(e) = Config::from_json(json.clone()) {
-            crate::warn!("current config is invalid: {e:#}");
-        }
-        json
+        (json, problem)
+    }
+
+    /// `editable` without the problem (already logged).
+    pub fn editable_json(path: &Path) -> serde_json::Value {
+        Config::editable(path).0
     }
 
     fn validate(&self) -> Result<()> {
@@ -232,6 +266,21 @@ impl Config {
         }
         if self.browser == Browser::External && self.command.is_empty() {
             bail!(tr!("`command` is empty while browser = \"external\"", "`command` est vide alors que browser = \"external\""));
+        }
+        Ok(())
+    }
+
+    /// Numeric limits: an out-of-range value is an error, or with `fix` is
+    /// brought back in range with a warning.
+    fn check_bounds(&mut self, fix: bool) -> Result<()> {
+        let s = &mut self.supervisor;
+        bound("check_interval_secs", &mut s.check_interval_secs, 1, 3600, false, fix)?;
+        bound("failures_before_down", &mut s.failures_before_down, 1, 100, false, fix)?;
+        bound("restart_every_hours", &mut s.restart_every_hours, 1, 8760, true, fix)?;
+        bound("max_memory_mb", &mut s.max_memory_mb, 100, 1 << 20, true, fix)?;
+        if self.window.mode != WindowMode::Fullscreen {
+            bound("width", &mut self.window.width, 200, 16384, false, fix)?;
+            bound("height", &mut self.window.height, 200, 16384, false, fix)?;
         }
         Ok(())
     }
@@ -249,6 +298,67 @@ impl Config {
             other => other,
         }
     }
+}
+
+/// Keeps `value` within `min..=max` (or 0 when `zero_ok`).
+fn bound<T>(name: &str, value: &mut T, min: u64, max: u64, zero_ok: bool, fix: bool) -> Result<()>
+where
+    T: Copy + Into<u64> + TryFrom<u64>,
+{
+    let v: u64 = (*value).into();
+    if (zero_ok && v == 0) || (min..=max).contains(&v) {
+        return Ok(());
+    }
+    let zero = if zero_ok { tr!(" (or 0)", " (ou 0)") } else { "" };
+    let message = tr!(
+        format!("`{name}` must be between {min} and {max}{zero}"),
+        format!("`{name}` doit être compris entre {min} et {max}{zero}")
+    );
+    if !fix {
+        bail!(message);
+    }
+    let fixed = v.clamp(min, max);
+    crate::warn!("{message}: {v} replaced by {fixed}");
+    if let Ok(fixed) = T::try_from(fixed) {
+        *value = fixed;
+    }
+    Ok(())
+}
+
+/// The file as JSON (TOML syntax only, no validation).
+fn read_file(path: &Path) -> Result<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Converts legacy settings: `window.fullscreen = false` becomes `mode = "windowed"`
+/// (unless another mode is set). Applied on every path (load, edit, save).
+fn normalize(json: &mut serde_json::Value) {
+    let Some(window) = json.get_mut("window").and_then(serde_json::Value::as_object_mut) else { return };
+    if let Some(fullscreen) = window.remove("fullscreen")
+        && fullscreen == serde_json::Value::Bool(false)
+        && window.get("mode").is_none_or(|m| m == "fullscreen")
+    {
+        window.insert("mode".into(), "windowed".into());
+    }
+}
+
+/// Settings in `json` that the program does not know (typos), as `a.b` paths.
+fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, known: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+        let (Some(map), Some(known_map)) = (value.as_object(), known.as_object()) else { return };
+        for (key, child) in map {
+            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            match known_map.get(key) {
+                Some(known_child) => walk(child, known_child, &path, out),
+                None => out.push(path),
+            }
+        }
+    }
+    let known = serde_json::to_value(Config::default()).unwrap_or_default();
+    let mut out = Vec::new();
+    walk(json, &known, "", &mut out);
+    out
 }
 
 /// Recursive merge: values from `patch` replace those in `base`.
@@ -277,23 +387,28 @@ fn copy_ownership(original: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Config file to use: explicit argument, else next to the executable, else
-/// /etc/ha-kiosk (Linux), else the user config directory. If none exists, returns
-/// where to create it (user config directory).
+/// Linux installation directory of the configuration.
+pub const SYSTEM_DIR: &str = "/etc/ha-kiosk";
+
+/// Config file to use: explicit argument, else /etc/ha-kiosk (Linux
+/// installation, also used by the service), else next to the executable
+/// (portable use), else the user config directory. If none exists, returns where
+/// to create it (user config directory).
 pub fn locate(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p);
     }
-    // /etc/ha-kiosk: Linux installation (systemd service).
-    let system = cfg!(target_os = "linux").then(|| PathBuf::from("/etc/ha-kiosk"));
+    let system = cfg!(target_os = "linux").then(|| PathBuf::from(SYSTEM_DIR));
     let candidates: Vec<PathBuf> =
-        [paths::exe_dir(), system, paths::config_dir()].into_iter().flatten().map(|d| d.join("config.toml")).collect();
-    candidates
-        .iter()
-        .find(|p| p.is_file())
-        .or(candidates.last())
-        .cloned()
-        .context("no config directory available — use --config")
+        [system, paths::exe_dir(), paths::config_dir()].into_iter().flatten().map(|d| d.join("config.toml")).collect();
+    let existing: Vec<&PathBuf> = candidates.iter().filter(|p| p.is_file()).collect();
+    if let [used, ignored @ ..] = existing.as_slice()
+        && !ignored.is_empty()
+    {
+        let ignored: Vec<String> = ignored.iter().map(|p| p.display().to_string()).collect();
+        crate::warn!("using {}; also found, ignored: {}", used.display(), ignored.join(", "));
+    }
+    existing.first().copied().or(candidates.last()).cloned().context("no config directory available — use --config")
 }
 
 /// Reads only the `language` setting, before the full config is loaded
@@ -350,16 +465,94 @@ mod tests {
         assert_eq!(cfg.dashboard_url().as_str(), "https://ha:8123/lovelace-kiosk/0");
     }
 
-    #[test]
-    fn legacy_fullscreen_false_becomes_windowed() {
-        let dir = std::env::temp_dir().join(format!("hk-test-{}", std::process::id()));
+    fn temp_config(name: &str, contents: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hk-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, "url = \"http://ha\"
-[window]
-fullscreen = false
-").unwrap();
+        std::fs::write(&path, contents).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn legacy_fullscreen_false_becomes_windowed() {
+        let (dir, path) = temp_config("legacy", "url = \"http://ha\"\n[window]\nfullscreen = false\n");
         assert_eq!(Config::load(&path).unwrap().window.mode, WindowMode::Windowed);
+        // Edit path (settings screen, CLI): shown and saved as windowed too.
+        let (json, problem) = Config::editable(&path);
+        assert!(problem.is_none());
+        assert_eq!(json["window"]["mode"], "windowed");
+        Config::commit(json, &path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().window.mode, WindowMode::Windowed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_mode_wins_over_legacy_fullscreen() {
+        let mut json = json!({"window": {"fullscreen": false, "mode": "borderless"}});
+        normalize(&mut json);
+        assert_eq!(json, json!({"window": {"mode": "borderless"}}));
+    }
+
+    #[test]
+    fn bounds_are_strict_on_input_and_lenient_on_load() {
+        let mut json = serde_json::to_value(Config::default()).unwrap();
+        json["supervisor"]["failures_before_down"] = json!(0);
+        assert!(Config::from_json(json.clone()).is_err());
+        json["supervisor"]["failures_before_down"] = json!(3);
+        json["supervisor"]["check_interval_secs"] = json!(u64::MAX);
+        assert!(Config::from_json(json.clone()).is_err());
+        json["supervisor"]["check_interval_secs"] = json!(10);
+        json["supervisor"]["restart_every_hours"] = json!(u64::MAX / 3600 + 1);
+        assert!(Config::from_json(json.clone()).is_err());
+        json["supervisor"]["restart_every_hours"] = json!(0);
+        json["supervisor"]["max_memory_mb"] = json!(5);
+        assert!(Config::from_json(json.clone()).is_err());
+        json["supervisor"]["max_memory_mb"] = json!(0);
+        json["window"]["mode"] = json!("windowed");
+        json["window"]["width"] = json!(0);
+        assert!(Config::from_json(json.clone()).is_err());
+        json["window"]["mode"] = json!("fullscreen");
+        assert!(Config::from_json(json).is_ok(), "size ignored in full screen");
+
+        let (dir, path) = temp_config("bounds", "url = \"http://ha\"\n[supervisor]\nfailures_before_down = 0\ncheck_interval_secs = 999999\n");
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.supervisor.failures_before_down, 1);
+        assert_eq!(cfg.supervisor.check_interval_secs, 3600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_keys_are_reported() {
+        let json = json!({"url": "http://ha", "max_memory": 350, "supervisor": {"max_memory_mb": 1, "typo": 2}, "window": {"gpu": true}});
+        assert_eq!(unknown_keys(&json), ["max_memory", "supervisor.typo"]);
+    }
+
+    #[test]
+    fn broken_file_is_reported_and_backed_up() {
+        let (dir, path) = temp_config("broken", "url = \"http://ha\"\n[window\n");
+        let (json, problem) = Config::editable(&path);
+        assert!(problem.is_some());
+        Config::commit(json, &path).unwrap();
+        assert!(Config::load(&path).is_ok());
+        assert!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap().contains("[window\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dashboard_url_variants() {
+        let mut cfg = Config { url: Url::parse("https://ha/base/").unwrap(), ..Config::default() };
+        cfg.dashboard = "lovelace".into();
+        assert_eq!(cfg.dashboard_url().as_str(), "https://ha/base/lovelace");
+        cfg.dashboard = "lovelace/0?kiosk".into();
+        assert_eq!(cfg.dashboard_url().as_str(), "https://ha/base/lovelace/0?kiosk");
+    }
+
+    #[test]
+    fn language_is_peeked_even_when_other_values_are_invalid() {
+        let (dir, path) = temp_config("peek", "language = \"fr\"\nurl = 5\n");
+        assert_eq!(peek_language(&path), Language::Fr);
+        std::fs::write(&path, "language = \"fr\"\n[window\n").unwrap();
+        assert_eq!(peek_language(&path), Language::Auto, "unparsable TOML: default");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

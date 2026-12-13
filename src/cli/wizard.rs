@@ -45,8 +45,11 @@ pub fn run(path: &Path) -> Result<()> {
     }
     warn_token_unsupported(&cfg);
 
-    Config::commit(cfg, path)?;
+    let warning = Config::commit(cfg, path)?;
     println!("\n{} {}", tr!("Configuration saved in", "Configuration enregistrée dans"), path.display());
+    if let Some(warning) = warning {
+        println!("{warning}");
+    }
     super::apply_hint();
     Ok(())
 }

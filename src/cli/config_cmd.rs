@@ -24,8 +24,11 @@ pub fn run(path: &Path, name: Option<&str>, value: Option<&str>) -> Result<()> {
         None => setting.prompt(&cfg)?,
     };
     setting.set(&mut cfg, new)?;
-    Config::commit(cfg, path)?;
+    let warning = Config::commit(cfg, path)?;
     println!("{} {} {}", setting.name, tr!("saved in", "enregistré dans"), path.display());
+    if let Some(warning) = warning {
+        println!("{warning}");
+    }
     super::apply_hint();
     Ok(())
 }

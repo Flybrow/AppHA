@@ -8,7 +8,7 @@ repository = "https://github.com/Flybrow/AppHA"
 
 [dependencies]
 anyhow = "1.0.104"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
@@ -21,6 +21,10 @@ wry = "0.57.0"
 # Same version as wry: access to the WebKitGTK TLS policy (self-signed certificates).
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
 gtk = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+# Same version as wry: watch the WebView2 processes (blank page after a crash).
+webview2-com = "0.39"
 
 [profile.release]
 opt-level = 3
