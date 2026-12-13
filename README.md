@@ -12,7 +12,7 @@ In Home Assistant: **your profile → Security → Long-lived access tokens → 
 ### Install
 
 <details>
-<summary><b>Raspberry Pi</b> (Pi 3/4/5, Raspberry Pi OS 64-bit)</summary>
+<summary><b>Raspberry Pi</b> (Pi 3/4/5, Raspberry Pi OS 64-bit, Bookworm or later)</summary>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Flybrow/AppHA/main/deploy/linux/get.sh | sudo sh -s -- $USER
@@ -69,7 +69,7 @@ Dans Home Assistant : **votre profil → Sécurité → Jetons d'accès longue d
 ### Installation
 
 <details>
-<summary><b>Raspberry Pi</b> (Pi 3/4/5, Raspberry Pi OS 64 bits)</summary>
+<summary><b>Raspberry Pi</b> (Pi 3/4/5, Raspberry Pi OS 64 bits, Bookworm ou plus récent)</summary>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Flybrow/AppHA/main/deploy/linux/get.sh | sudo sh -s -- $USER
